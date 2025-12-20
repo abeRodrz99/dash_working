@@ -1,0 +1,2671 @@
+//
+//  ContentView.swift
+//  Run Log
+//
+//  Created by Abel on 11/20/25.
+//
+
+import SwiftUI
+import Combine
+import Charts
+import UIKit
+
+// MARK: - Smart Keyboard Dismissal (Fix for Hit Box Issues)
+
+/// A background view that listens for taps without blocking interaction with buttons/pickers
+struct BackgroundTapClicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+        // 🔥 This is the key: It allows the tap to pass through to the Picker/Button
+        tap.cancelsTouchesInView = false
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {}
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    class Coordinator: NSObject {
+        @objc func tapped() {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+    }
+}
+
+extension View {
+    /// Adds a background tap gesture that dismisses keyboard WITHOUT blocking buttons
+    func smartTapToDismiss() -> some View {
+        self.background(BackgroundTapClicker())
+    }
+    
+    // Simple helper if called manually
+    func hideKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+}
+
+// MARK: - Interval Models
+
+enum IntervalSegmentType: String, Codable, CaseIterable, Identifiable {
+    case warmup = "Warm Up"
+    case work = "Work"
+    case recovery = "Recover"
+    case cooldown = "Cool Down"
+    case repeatBlock = "Repeat Set"
+    
+    var id: String { rawValue }
+    
+    var color: Color {
+        switch self {
+        case .warmup: return .yellow
+        case .work: return .red
+        case .recovery: return .teal
+        case .cooldown: return .blue
+        case .repeatBlock: return .purple
+        }
+    }
+    
+    var icon: String {
+        switch self {
+        case .warmup: return "figure.walk"
+        case .work: return "figure.run"
+        case .recovery: return "lungs.fill"
+        case .cooldown: return "snowflake"
+        case .repeatBlock: return "repeat"
+        }
+    }
+}
+
+struct IntervalSegment: Identifiable, Codable, Hashable {
+    var id = UUID()
+    var type: IntervalSegmentType
+    var duration: String // e.g. "400m" or "2 mins"
+    var target: String   // e.g. "@ 5k pace" or "Zone 4"
+    
+    // New properties for looping
+    var repeatCount: Int = 1
+    var subSegments: [IntervalSegment] = []
+}
+
+// MARK: - Models & Store
+
+enum RunType: String, CaseIterable, Identifiable, Codable {
+    case easy = "Easy"
+    case long = "Long Run"
+    case tempo = "Tempo"
+    case threshold = "Intervals"
+    case other = "Other"
+
+    var id: String { rawValue }
+
+    // Default color (can be overridden by RunTypeColorManager)
+    var color: Color {
+        switch self {
+        case .easy: return .green
+        case .long: return .blue
+        case .tempo: return .orange
+        case .threshold: return .red
+        case .other: return .gray
+        }
+    }
+}
+
+enum PRType: String, CaseIterable, Identifiable, Codable {
+    case mile
+    case fiveK
+    case tenK
+    case halfMarathon
+    case marathon
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .mile:          return "Mile"
+        case .fiveK:         return "5K"
+        case .tenK:          return "10K"
+        case .halfMarathon:  return "Half Marathon"
+        case .marathon:      return "Marathon"
+        }
+    }
+}
+
+struct RunEntry: Identifiable, Hashable, Codable {
+    let id: UUID
+    var date: Date
+    var type: RunType
+    var title: String
+    var notes: String
+    var distanceMiles: Double?
+    var postNotes: String?
+    var customTypeName: String?
+    var intervals: [IntervalSegment]?
+
+    init(
+        id: UUID = UUID(),
+        date: Date,
+        type: RunType,
+        title: String,
+        notes: String,
+        distanceMiles: Double? = nil,
+        postNotes: String? = nil,
+        customTypeName: String? = nil,
+        intervals: [IntervalSegment]? = nil
+    ) {
+        self.id = id
+        self.date = date
+        self.type = type
+        self.title = title
+        self.notes = notes
+        self.distanceMiles = distanceMiles
+        self.postNotes = postNotes
+        self.customTypeName = customTypeName
+        self.intervals = intervals
+    }
+}
+
+extension RunEntry {
+    var displayTypeName: String {
+        if let custom = customTypeName, !custom.isEmpty {
+            return custom
+        }
+        return type.rawValue
+    }
+}
+
+class RunStore: ObservableObject {
+    @Published var runsByDate: [String: [RunEntry]] = [:] {
+        didSet { save() }
+    }
+
+    @Published var completedRuns: [RunEntry] = [] {
+        didSet { save() }
+    }
+
+    @Published var personalRecords: [PRType: UUID] = [:] {
+        didSet { save() }
+    }
+
+    // Store PR times separately as strings (e.g. "22:15")
+    @Published var prTimes: [PRType: String] = [:] {
+        didSet { save() }
+    }
+
+    private let storageKey = "RunStoreData"
+
+    struct StoredData: Codable {
+        var runsByDate: [String: [RunEntry]]
+        var completedRuns: [RunEntry]
+        var personalRecords: [PRType: UUID]?
+        var prTimes: [PRType: String]?
+    }
+
+    init() {
+        load()
+    }
+
+    func addRun(
+        date: Date,
+        type: RunType,
+        title: String,
+        notes: String,
+        distanceMiles: Double?,
+        customTypeName: String? = nil,
+        intervals: [IntervalSegment]? = nil
+    ) {
+        let entry = RunEntry(
+            date: date,
+            type: type,
+            title: title,
+            notes: notes,
+            distanceMiles: distanceMiles,
+            postNotes: nil,
+            customTypeName: customTypeName,
+            intervals: intervals
+        )
+        let key = Self.key(for: date)
+        runsByDate[key, default: []].append(entry)
+    }
+
+    func updateRun(
+        _ run: RunEntry,
+        date: Date,
+        type: RunType,
+        title: String,
+        notes: String,
+        distanceMiles: Double?,
+        customTypeName: String? = nil,
+        intervals: [IntervalSegment]? = nil
+    ) {
+        let oldKey = Self.key(for: run.date)
+
+        if var runs = runsByDate[oldKey] {
+            if let index = runs.firstIndex(where: { $0.id == run.id }) {
+                runs.remove(at: index)
+                runsByDate[oldKey] = runs
+            }
+        }
+
+        let updated = RunEntry(
+            id: run.id,
+            date: date,
+            type: type,
+            title: title,
+            notes: notes,
+            distanceMiles: distanceMiles,
+            postNotes: run.postNotes,
+            customTypeName: customTypeName,
+            intervals: intervals
+        )
+
+        let newKey = Self.key(for: date)
+        runsByDate[newKey, default: []].append(updated)
+
+        // Also update in completedRuns if present
+        if let idx = completedRuns.firstIndex(where: { $0.id == run.id }) {
+            completedRuns[idx] = updated
+        }
+    }
+
+    func markRunCompleted(_ run: RunEntry) {
+        if !completedRuns.contains(where: { $0.id == run.id }) {
+            completedRuns.append(run)
+        }
+    }
+
+    func deleteRun(_ run: RunEntry) {
+        let key = Self.key(for: run.date)
+        if var runs = runsByDate[key] {
+            runs.removeAll { $0.id == run.id }
+            if runs.isEmpty {
+                runsByDate.removeValue(forKey: key)
+            } else {
+                runsByDate[key] = runs
+            }
+        }
+
+        completedRuns.removeAll { $0.id == run.id }
+
+        for (type, id) in personalRecords where id == run.id {
+            personalRecords.removeValue(forKey: type)
+            prTimes.removeValue(forKey: type)
+        }
+    }
+
+    func updatePostNotes(_ run: RunEntry, postNotes: String) {
+        if let index = completedRuns.firstIndex(where: { $0.id == run.id }) {
+            completedRuns[index].postNotes = postNotes
+        }
+    }
+
+    // MARK: - PR helpers
+
+    func prRun(for type: PRType) -> RunEntry? {
+        guard let id = personalRecords[type] else { return nil }
+        return completedRuns.first { $0.id == id }
+    }
+
+    func setPR(_ run: RunEntry, for type: PRType) {
+        personalRecords[type] = run.id
+    }
+
+    func clearPR(for type: PRType) {
+        personalRecords.removeValue(forKey: type)
+        prTimes.removeValue(forKey: type)
+    }
+
+    func prTime(for type: PRType) -> String? {
+        prTimes[type]
+    }
+
+    func setPRTime(_ time: String?, for type: PRType) {
+        let trimmed = time?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            prTimes.removeValue(forKey: type)
+        } else {
+            prTimes[type] = trimmed
+        }
+    }
+
+    // MARK: - Persistence
+
+    static func key(for date: Date) -> String {
+        date.formatted(.iso8601.year().month().day())
+    }
+
+    private func save() {
+        let encoder = JSONEncoder()
+        if let data = try? encoder.encode(
+            StoredData(
+                runsByDate: runsByDate,
+                completedRuns: completedRuns,
+                personalRecords: personalRecords,
+                prTimes: prTimes
+            )
+        ) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: storageKey) else { return }
+        let decoder = JSONDecoder()
+        if let stored = try? decoder.decode(StoredData.self, from: data) {
+            runsByDate = stored.runsByDate
+            completedRuns = stored.completedRuns
+            personalRecords = stored.personalRecords ?? [:]
+            prTimes = stored.prTimes ?? [:]
+        }
+    }
+}
+
+// MARK: - Custom Run Type Storage
+
+struct CustomRunTypeStorage {
+    private static let key = "CustomRunTypeNames"
+
+    static func load() -> [String] {
+        UserDefaults.standard.stringArray(forKey: key) ?? []
+    }
+
+    static func save(_ names: [String]) {
+        UserDefaults.standard.set(names, forKey: key)
+    }
+}
+
+// MARK: - Run Type Color Manager
+
+final class RunTypeColorManager: ObservableObject {
+    @Published private(set) var colors: [RunType: Color] = [:]
+
+    private let storageKey = "RunTypeColors"
+
+    struct StoredColor: Codable {
+        let red: Double
+        let green: Double
+        let blue: Double
+        let alpha: Double
+    }
+
+    init() {
+        load()
+    }
+
+    func color(for type: RunType) -> Color {
+        colors[type] ?? type.color
+    }
+
+    func set(_ color: Color, for type: RunType) {
+        colors[type] = color
+        save()
+    }
+
+    func binding(for type: RunType) -> Binding<Color> {
+        Binding(
+            get: { self.color(for: type) },
+            set: { newValue in
+                self.set(newValue, for: type)
+            }
+        )
+    }
+
+    private func save() {
+        var dict: [String: StoredColor] = [:]
+
+        for (type, color) in colors {
+            #if canImport(UIKit)
+            let uiColor = UIColor(color)
+
+            guard let components = uiColor.cgColor.components else { continue }
+
+            let r, g, b, a: Double
+
+            switch components.count {
+            case 2:
+                // Grayscale + alpha
+                let gray = components[0]
+                let alpha = components[1]
+                r = Double(gray)
+                g = Double(gray)
+                b = Double(gray)
+                a = Double(alpha)
+
+            case 3:
+                // RGB, no explicit alpha
+                r = Double(components[0])
+                g = Double(components[1])
+                b = Double(components[2])
+                a = 1.0
+
+            default:
+                // RGBA
+                r = Double(components[0])
+                g = Double(components[1])
+                b = Double(components[2])
+                a = Double(components[3])
+            }
+
+            dict[type.rawValue] = StoredColor(
+                red: r,
+                green: g,
+                blue: b,
+                alpha: a
+            )
+            #endif
+        }
+
+        let encoder = JSONEncoder()
+        if let data = try? encoder.encode(dict) {
+            UserDefaults.standard.set(data, forKey: storageKey)
+        }
+    }
+
+    private func load() {
+        guard let data = UserDefaults.standard.data(forKey: storageKey) else { return }
+        let decoder = JSONDecoder()
+        if let dict = try? decoder.decode([String: StoredColor].self, from: data) {
+            var result: [RunType: Color] = [:]
+            for (key, stored) in dict {
+                if let type = RunType(rawValue: key) {
+                    let base = Color(
+                        red: stored.red,
+                        green: stored.green,
+                        blue: stored.blue
+                    )
+                    result[type] = base.opacity(stored.alpha)
+                }
+            }
+            colors = result
+        }
+    }
+}
+
+// MARK: - Appearance Option
+
+enum AppearanceOption: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return "System"
+        case .light:  return "Light"
+        case .dark:   return "Dark"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light:  return .light
+        case .dark:   return .dark
+        }
+    }
+}
+
+// MARK: - Animations & Styles
+
+struct BouncyButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1.0)
+            .animation(.spring(response: 0.3, dampingFraction: 0.6), value: configuration.isPressed)
+    }
+}
+
+// MARK: - Interval UI Components
+
+struct IntervalRepeatSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    
+    // Callback to pass the generated segments back to the builder
+    var onAdd: (IntervalSegment) -> Void
+    
+    @State private var repeatCount: Int = 4
+    
+    // Work
+    @State private var workDuration: String = ""
+    @State private var workTarget: String = ""
+    
+    // Recovery
+    @State private var recoveryDuration: String = ""
+    @State private var recoveryTarget: String = ""
+    
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Stepper(value: $repeatCount, in: 2...50) {
+                        HStack {
+                            Text("Repeats")
+                            Spacer()
+                            Text("\(repeatCount)x")
+                                .fontWeight(.bold)
+                                .foregroundColor(.accentColor)
+                        }
+                    }
+                } header: {
+                    Text("Structure")
+                } footer: {
+                    Text("This will generate a single block containing \(repeatCount) sets.")
+                }
+                
+                Section("Work Segment") {
+                    HStack {
+                        Image(systemName: "figure.run")
+                            .foregroundColor(.red)
+                        TextField("Duration (e.g. 400m)", text: $workDuration)
+                    }
+                    HStack {
+                        Image(systemName: "target")
+                            .foregroundColor(.gray)
+                        TextField("Target (e.g. 5k Pace)", text: $workTarget)
+                    }
+                }
+                
+                Section("Recovery Segment") {
+                    HStack {
+                        Image(systemName: "lungs.fill")
+                            .foregroundColor(.teal)
+                        TextField("Duration (e.g. 1 min)", text: $recoveryDuration)
+                    }
+                    HStack {
+                        Image(systemName: "target")
+                            .foregroundColor(.gray)
+                        TextField("Target (e.g. Jog)", text: $recoveryTarget)
+                    }
+                }
+            }
+            .navigationTitle("Add Repeat Set")
+            .navigationBarTitleDisplayMode(.inline)
+            .scrollDismissesKeyboard(.interactively)
+            .smartTapToDismiss() // <--- SMART DISMISS
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Add") {
+                        generateBlock()
+                    }
+                    .fontWeight(.bold)
+                    .disabled(workDuration.isEmpty)
+                }
+            }
+        }
+    }
+    
+    private func generateBlock() {
+        var newSubSegments: [IntervalSegment] = []
+        
+        // Add Work
+        let work = IntervalSegment(
+            type: .work,
+            duration: workDuration,
+            target: workTarget
+        )
+        newSubSegments.append(work)
+        
+        // Add Recovery (only if duration is provided)
+        if !recoveryDuration.isEmpty {
+            let recovery = IntervalSegment(
+                type: .recovery,
+                duration: recoveryDuration,
+                target: recoveryTarget
+            )
+            newSubSegments.append(recovery)
+        }
+        
+        // Create the Container Segment
+        let block = IntervalSegment(
+            type: .repeatBlock,
+            duration: "", // Not used for blocks
+            target: "",   // Not used for blocks
+            repeatCount: repeatCount,
+            subSegments: newSubSegments
+        )
+        
+        onAdd(block)
+        dismiss()
+    }
+}
+
+struct IntervalBuilderView: View {
+    @Binding var segments: [IntervalSegment]
+    @State private var showingRepeatSheet = false
+    
+    var body: some View {
+        VStack(spacing: 12) {
+            // List of segments
+            ForEach(segments, id: \.id) { segment in
+                let binding = Binding(
+                    get: { segment },
+                    set: { updated in
+                        if let i = segments.firstIndex(where: { $0.id == segment.id }) {
+                            segments[i] = updated
+                        }
+                    }
+                )
+                
+                if segment.type == .repeatBlock {
+                    // Render Condensed Block
+                    HStack(spacing: 12) {
+                        Image(systemName: "repeat")
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 32)
+                            .background(Color.purple)
+                            .clipShape(Circle())
+                        
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(segment.repeatCount) Sets")
+                                .font(.system(.body, design: .rounded).bold())
+                            
+                            // Include Targets in the Summary
+                            let descriptions = segment.subSegments.map { sub in
+                                if sub.target.isEmpty {
+                                    return sub.duration
+                                } else {
+                                    return "\(sub.duration) (\(sub.target))"
+                                }
+                            }.joined(separator: " + ")
+                            
+                            Text(descriptions)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                        }
+                        
+                        Spacer()
+                        
+                        Button {
+                            withAnimation {
+                                segments.removeAll { $0.id == segment.id }
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.gray.opacity(0.3))
+                                .font(.title3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding()
+                    .background(Color(.systemGray6))
+                    .cornerRadius(12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    
+                } else {
+                    // Render Standard Editable Row
+                    HStack(spacing: 12) {
+                        Image(systemName: binding.wrappedValue.type.icon)
+                            .foregroundColor(.white)
+                            .frame(width: 32, height: 32)
+                            .background(binding.wrappedValue.type.color)
+                            .clipShape(Circle())
+                        
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField("Duration", text: binding.duration)
+                                .font(.system(.body, design: .rounded).bold())
+                            
+                            TextField("Target", text: binding.target)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        
+                        Spacer()
+                        
+                        Button {
+                            withAnimation {
+                                segments.removeAll { $0.id == segment.id }
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(.gray.opacity(0.3))
+                                .font(.title3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding()
+                    .background(Color(.systemGray6))
+                    .cornerRadius(12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            
+            // Action Buttons
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    
+                    // 1. The Repeat Button
+                    Button {
+                        showingRepeatSheet = true
+                    } label: {
+                        Label("Repeat", systemImage: "repeat")
+                            .font(.caption.weight(.bold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Color.primary) // Black/White contrast
+                            .foregroundColor(Color(.systemBackground))
+                            .clipShape(Capsule())
+                    }
+                    
+                    Divider()
+                        .frame(height: 20)
+                    
+                    // 2. Standard Segment Buttons (Exclude .repeatBlock from manual add)
+                    ForEach(IntervalSegmentType.allCases.filter { $0 != .repeatBlock }) { type in
+                        Button {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                                segments.append(IntervalSegment(type: type, duration: "", target: ""))
+                            }
+                        } label: {
+                            Label(type.rawValue, systemImage: "plus")
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(type.color.opacity(0.15))
+                                .foregroundColor(type.color)
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+            .padding(.top, 4)
+        }
+        .sheet(isPresented: $showingRepeatSheet) {
+            IntervalRepeatSheet { newBlock in
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                    segments.append(newBlock)
+                }
+            }
+            .presentationDetents([.medium])
+        }
+    }
+}
+
+struct IntervalDisplayView: View {
+    let segments: [IntervalSegment]
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            // Iterate directly over segments, keeping blocks intact
+            ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
+                HStack(spacing: 16) {
+                    // Visual Timeline Line
+                    VStack(spacing: 0) {
+                        // Top connector (hidden for first item)
+                        Rectangle()
+                            .fill(index == 0 ? Color.clear : Color(.systemGray5))
+                            .frame(width: 2)
+                        
+                        Image(systemName: segment.type.icon)
+                            .font(.caption2)
+                            .foregroundColor(.white)
+                            .frame(width: 24, height: 24)
+                            .background(segment.type.color)
+                            .clipShape(Circle())
+                        
+                        // Bottom connector (hidden for last item)
+                        Rectangle()
+                            .fill(index == segments.count - 1 ? Color.clear : Color(.systemGray5))
+                            .frame(width: 2)
+                    }
+                    .frame(width: 24)
+                    
+                    // Content
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            if segment.type == .repeatBlock {
+                                Text("\(segment.repeatCount)x SETS")
+                                    .font(.caption2)
+                                    .fontWeight(.bold)
+                                    .foregroundColor(segment.type.color)
+                            } else {
+                                Text(segment.type.rawValue.uppercased())
+                                    .font(.caption2)
+                                    .fontWeight(.bold)
+                                    .foregroundColor(segment.type.color)
+                            }
+                            Spacer()
+                        }
+                        
+                        if segment.type == .repeatBlock {
+                            // Generate Summary String with Targets
+                            let descriptions = segment.subSegments.map { sub in
+                                if sub.target.isEmpty {
+                                    return sub.duration
+                                } else {
+                                    return "\(sub.duration) (\(sub.target))"
+                                }
+                            }.joined(separator: " + ")
+                            
+                            Text(descriptions)
+                                .font(.system(.body, design: .rounded).weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(segment.duration.isEmpty ? "--" : segment.duration)
+                                .font(.system(.body, design: .rounded).weight(.medium))
+                            
+                            if !segment.target.isEmpty {
+                                Text(segment.target)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 12)
+                    
+                    Spacer()
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Root
+
+struct ContentView: View {
+    @StateObject private var runStore = RunStore()
+    @StateObject private var colorManager = RunTypeColorManager()
+
+    @AppStorage("appearanceOption")
+    private var appearanceOptionRaw: String = AppearanceOption.system.rawValue
+
+    private var appearanceOption: AppearanceOption {
+        AppearanceOption(rawValue: appearanceOptionRaw) ?? .system
+    }
+
+    var body: some View {
+        TabView {
+            NavigationStack {
+                RunLogScreen()
+            }
+            .tabItem {
+                Label("Runs", systemImage: "figure.run")
+            }
+
+            NavigationStack {
+                HistoryView()
+            }
+            .tabItem {
+                Label("History", systemImage: "chart.bar.horizontal.page")
+            }
+
+            NavigationStack {
+                StatsView()
+            }
+            .tabItem {
+                Label("Stats", systemImage: "star.fill")
+            }
+
+            NavigationStack {
+                SettingsView()
+            }
+            .tabItem {
+                Label("Settings", systemImage: "gearshape")
+            }
+        }
+        .environmentObject(runStore)
+        .environmentObject(colorManager)
+        .preferredColorScheme(appearanceOption.colorScheme)
+    }
+}
+
+// MARK: - Detail Mode
+
+enum RunDetailMode {
+    case planned
+    case completed
+}
+
+// MARK: - Swipe Direction
+
+private enum SwipeDirection {
+    case forward
+    case backward
+}
+
+// MARK: - Main Screen (swipable weeks + animation)
+
+struct RunLogScreen: View {
+    @EnvironmentObject var store: RunStore
+    @EnvironmentObject var colorManager: RunTypeColorManager
+
+    @State private var selectedDate = Date()
+    @State private var showingAddRunSheet = false
+    @State private var selectedRunForDetail: RunEntry?
+    @State private var selectedRunMode: RunDetailMode = .planned
+
+    @State private var weekOffset = 0                // 0 = this week, 1 = next, 2 = in 2 weeks
+    private let maxAdvanceWeeks = 2
+    @State private var swipeDirection: SwipeDirection = .forward
+
+    private var weekAnchor: Date {
+        Calendar.current.date(byAdding: .weekOfYear, value: weekOffset, to: Date()) ?? Date()
+    }
+
+    private var weekDates: [Date] {
+        let calendar = Calendar.current
+        let start = calendar.dateInterval(of: .weekOfYear, for: weekAnchor)!.start
+        return (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+    }
+
+    private var weekTitle: String {
+        switch weekOffset {
+        case 0: return "This Week"
+        case 1: return "Next Week"
+        case 2: return "In 2 Weeks"
+        default: return "Week"
+        }
+    }
+
+    private var weekTransition: AnyTransition {
+        switch swipeDirection {
+        case .forward:
+            return .asymmetric(
+                insertion: .move(edge: .trailing).combined(with: .opacity),
+                removal: .move(edge: .leading).combined(with: .opacity)
+            )
+        case .backward:
+            return .asymmetric(
+                insertion: .move(edge: .leading).combined(with: .opacity),
+                removal: .move(edge: .trailing).combined(with: .opacity)
+            )
+        }
+    }
+
+    var body: some View {
+        let swipeGesture = DragGesture()
+            .onEnded { value in
+                let horizontal = value.translation.width
+                let vertical = value.translation.height
+
+                guard abs(horizontal) > abs(vertical),
+                      abs(horizontal) > 40 else { return }
+
+                let calendar = Calendar.current
+
+                if horizontal < 0, weekOffset < maxAdvanceWeeks {
+                    swipeDirection = .forward
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        weekOffset += 1
+                        if let newDate = calendar.date(byAdding: .weekOfYear, value: 1, to: selectedDate) {
+                            selectedDate = newDate
+                        }
+                    }
+                } else if horizontal > 0, weekOffset > 0 {
+                    swipeDirection = .backward
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        weekOffset -= 1
+                        if let newDate = calendar.date(byAdding: .weekOfYear, value: -1, to: selectedDate) {
+                            selectedDate = newDate
+                        }
+                    }
+                }
+            }
+
+        VStack(spacing: 20) {
+            // HEADER
+            HStack {
+                Button {
+                    let today = Date()
+                    swipeDirection = .backward
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        weekOffset = 0
+                        selectedDate = today
+                    }
+                } label: {
+                    Text(weekTitle)
+                        .font(.title2)
+                        .fontWeight(.bold)
+                }
+                .buttonStyle(BouncyButtonStyle())
+
+                Spacer()
+
+                Button {
+                    showingAddRunSheet = true
+                } label: {
+                    Label("Add Run", systemImage: "plus.circle.fill")
+                        .font(.subheadline)
+                }
+                .buttonStyle(BouncyButtonStyle())
+            }
+            .padding(.horizontal)
+
+            // Animated block: calendar + list
+            ZStack {
+                VStack(alignment: .leading, spacing: 10) {
+                    WeekCalendarView(
+                        selectedDate: $selectedDate,
+                        weekDates: weekDates,
+                        runsForDate: { store.runsByDate[RunStore.key(for: $0)] ?? [] }
+                    )
+                    .padding(.bottom, 8)
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Runs for Week of \(formatted(weekAnchor))")
+                            .font(.headline)
+                            .padding(.horizontal)
+
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                ForEach(weekDates, id: \.self) { date in
+                                    let key = RunStore.key(for: date)
+                                    let runs = store.runsByDate[key] ?? []
+
+                                    if !runs.isEmpty {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            Text(formatted(date))
+                                                .font(.subheadline)
+                                                .fontWeight(.semibold)
+                                                .padding(.horizontal)
+
+                                            ForEach(runs, id: \.id) { run in
+                                                let isCompleted = store.completedRuns.contains { $0.id == run.id }
+
+                                                RunCardView(run: run, isCompleted: isCompleted)
+                                                    .padding(.horizontal)
+                                                    .onTapGesture {
+                                                        selectedRunMode = isCompleted ? .completed : .planned
+                                                        selectedRunForDetail = run
+                                                    }
+                                                    .contextMenu {
+                                                        Button(role: .destructive) {
+                                                            withAnimation {
+                                                                store.deleteRun(run)
+                                                            }
+                                                        } label: {
+                                                            Label("Delete Run", systemImage: "trash")
+                                                        }
+                                                    }
+                                            }
+                                            .transition(.asymmetric(
+                                                insertion: .scale(scale: 0.9).combined(with: .opacity),
+                                                removal: .scale(scale: 0.8).combined(with: .opacity)
+                                            ))
+                                        }
+                                        .padding(.top, 4)
+                                    }
+                                }
+                                
+                                if weekDates.allSatisfy({ (store.runsByDate[RunStore.key(for: $0)] ?? []).isEmpty }) {
+                                    Text("No runs this week yet.")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                        .padding(.horizontal)
+                                        .padding(.top, 8)
+                                }
+                            }
+                            .animation(.spring(response: 0.4, dampingFraction: 0.8), value: store.runsByDate)
+                        }
+                    }
+                }
+                .id(weekOffset)
+                .transition(weekTransition)
+            }
+
+            Spacer()
+        }
+        .padding(.top)
+        .gesture(swipeGesture)
+        .sheet(item: $selectedRunForDetail) { run in
+            RunDetailView(run: run, mode: selectedRunMode)
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $showingAddRunSheet) {
+            AddRunSheet(initialDate: selectedDate)
+                .environmentObject(store)
+                .presentationDetents([.medium, .large])
+        }
+    }
+
+    private func formatted(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .omitted)
+    }
+}
+
+// MARK: - Run Card View (Helper)
+
+struct RunCardView: View {
+    let run: RunEntry
+    let isCompleted: Bool
+    @EnvironmentObject var colorManager: RunTypeColorManager
+
+    // Helper to generate the text summary for intervals
+    private var workoutDescription: String {
+        // 1. If we have structured intervals, generate a smart summary
+        if let intervals = run.intervals, !intervals.isEmpty {
+            var lines: [String] = []
+            
+            for segment in intervals {
+                switch segment.type {
+                case .repeatBlock:
+                    // Create string like: "6 x 400m @ 5k Pace"
+                    let reps = "\(segment.repeatCount)x"
+                    
+                    // Find the 'work' segment inside to extract duration/target
+                    if let workSegment = segment.subSegments.first(where: { $0.type == .work }) {
+                        let duration = workSegment.duration
+                        let target = workSegment.target.isEmpty ? "" : "@ \(workSegment.target)"
+                        lines.append("• \(reps) \(duration) \(target)")
+                    } else {
+                        // Fallback if no work segment found
+                        lines.append("• \(reps) Set")
+                    }
+                    
+                case .warmup:
+                    lines.append("• Warm Up: \(segment.duration)")
+                    
+                case .cooldown:
+                    lines.append("• Cool Down: \(segment.duration)")
+                    
+                default:
+                    // Skip individual rest/recovery lines to keep the card clean
+                    break
+                }
+            }
+            return lines.joined(separator: "\n")
+        }
+        
+        // 2. Fallback to standard notes for non-interval runs
+        return run.notes
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // LEFT ACCENT BAR (Visible only when completed for that "Pop")
+            if isCompleted {
+                Rectangle()
+                    .fill(colorManager.color(for: run.type))
+                    .frame(width: 6)
+            }
+            
+            HStack(alignment: .top, spacing: 12) {
+                // Icon (Circle) - Only show if NOT completed (since the bar takes over color duty)
+                if !isCompleted {
+                    Circle()
+                        .fill(colorManager.color(for: run.type))
+                        .frame(width: 10, height: 10)
+                        .padding(.top, 6)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    // HEADER ROW
+                    HStack(spacing: 6) {
+                        Text(run.displayTypeName.uppercased())
+                            .font(.caption)
+                            .fontWeight(.bold)
+                            .foregroundColor(isCompleted ? .primary.opacity(0.6) : colorManager.color(for: run.type))
+
+                        if isCompleted {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundColor(colorManager.color(for: run.type))
+                        }
+                        
+                        Spacer()
+                        
+                        // Distance Badge (Top Right)
+                        if let dist = run.distanceMiles {
+                            Text(String(format: "%.1f mi", dist))
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.05))
+                                )
+                        }
+                    }
+
+                    // TITLE
+                    Text(run.title)
+                        .font(.body)
+                        .fontWeight(isCompleted ? .regular : .medium)
+                        .strikethrough(isCompleted, color: .secondary)
+
+                    // DESCRIPTION / INTERVAL SUMMARY
+                    if !workoutDescription.isEmpty {
+                        Text(workoutDescription)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer()
+            }
+            .padding(14)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(
+                    isCompleted ? colorManager.color(for: run.type).opacity(0.15) : Color(.systemGray6)
+                )
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 16)) // Clips the accent bar
+        .contentShape(Rectangle())
+    }
+}
+
+// MARK: - Add Run Sheet
+
+struct AddRunSheet: View {
+    @EnvironmentObject var store: RunStore
+    @Environment(\.dismiss) private var dismiss
+
+    let initialDate: Date
+
+    @State private var runDate: Date
+    @State private var runType: RunType = .easy
+    @State private var runNotes: String = ""
+    @State private var distanceText: String = ""
+    @State private var customRunTypeNames: [String] = CustomRunTypeStorage.load()
+    @State private var selectedCustomType: String = ""
+    @State private var showingPaceCalculator = false
+    
+    // New Interval Builder State
+    @State private var intervals: [IntervalSegment] = []
+
+    init(initialDate: Date) {
+        self.initialDate = initialDate
+        _runDate = State(initialValue: initialDate)
+    }
+
+    /// Auto-generated run name
+    private var generatedTitle: String {
+        // 1. SMART INTERVAL NAMING
+        // If this is an Interval run and contains a Repeat Block, name it by the repeats (e.g. "6x400m Interval Run")
+        if runType == .threshold, let block = intervals.first(where: { $0.type == .repeatBlock }) {
+            let count = block.repeatCount
+            
+            // Find the 'work' segment inside to get the distance (e.g. "400m")
+            // Default to "Interval" if the user hasn't typed a duration yet.
+            let workDuration = block.subSegments.first(where: { $0.type == .work })?.duration ?? ""
+            
+            if workDuration.isEmpty {
+                return "\(count)x Interval Run"
+            } else {
+                return "\(count)x\(workDuration) Interval Run"
+            }
+        }
+
+        // 2. STANDARD NAMING (Distance + Type)
+        // Normalize distance text (handle commas)
+        let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+        let distance = Double(normalized)
+
+        // Decide which label to use for the type
+        let baseTypeName: String
+        if !selectedCustomType.isEmpty {
+            baseTypeName = selectedCustomType
+        } else {
+            switch runType {
+            case .easy:      baseTypeName = "Easy Run"
+            case .long:      baseTypeName = "Long Run"
+            case .tempo:     baseTypeName = "Tempo Run"
+            case .threshold: baseTypeName = "Interval Run"
+            case .other:     baseTypeName = "Run"
+            }
+        }
+
+        // If we have a valid distance, include it in the name
+        if let d = distance, d > 0 {
+            let whole = floor(d)
+            let isInteger = abs(d - whole) < 0.01
+            let distanceString: String = isInteger ? String(Int(whole)) : String(format: "%.1f", d)
+            let unit = (abs(d - 1.0) < 0.01) ? "Mile" : "Miles"
+            return "\(distanceString) \(unit) \(baseTypeName)"
+        } else {
+            // No distance – just show the type name
+            return baseTypeName
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Run Details") {
+                    DatePicker("Date", selection: $runDate, displayedComponents: .date)
+
+                    Picker("Type", selection: $runType) {
+                        ForEach(RunType.allCases) { type in
+                            Text(type.rawValue).tag(type)
+                        }
+                    }
+
+                    if !customRunTypeNames.isEmpty {
+                        Picker("Custom Type", selection: $selectedCustomType) {
+                            Text("None").tag("")
+                            ForEach(customRunTypeNames, id: \.self) { name in
+                                Text(name).tag(name)
+                            }
+                        }
+                    }
+
+                    TextField("Distance (mi)", text: $distanceText)
+                        .keyboardType(.decimalPad)
+                }
+
+                Section("Workout Structure") {
+                    if runType == .threshold {
+                        IntervalBuilderView(segments: $intervals)
+                    } else {
+                        TextEditor(text: $runNotes)
+                            .frame(minHeight: 80)
+                        
+                        Button("Use Pace Calculator") {
+                            showingPaceCalculator = true
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Add Run")
+            .scrollDismissesKeyboard(.interactively)
+            .smartTapToDismiss() // <--- SMART DISMISS
+            .onAppear {
+                // Reload custom types so new ones from Settings show up
+                customRunTypeNames = CustomRunTypeStorage.load()
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel", action: dismiss.callAsFunction)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+                        let distance = Double(normalized)
+                        let customType = selectedCustomType.isEmpty ? nil : selectedCustomType
+
+                        store.addRun(
+                            date: runDate,
+                            type: runType,
+                            title: generatedTitle,          // Uses the new naming logic
+                            notes: runNotes,
+                            distanceMiles: distance,
+                            customTypeName: customType,
+                            intervals: runType == .threshold ? intervals : nil
+                        )
+                        dismiss()
+                    }
+                }
+            }
+            .sheet(isPresented: $showingPaceCalculator) {
+                // Use distanceText as the miles input; fall back to 1 if invalid
+                let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+                let distance = Double(normalized) ?? 0
+                let milesInt = max(1, Int(distance.rounded(.toNearestOrEven)))
+
+                PaceCalculatorView(
+                    distanceMiles: milesInt
+                ) { text in
+                    // Put the output directly into the Pace Targets section
+                    runNotes = text
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Edit Run Sheet
+
+struct EditRunSheet: View {
+    @EnvironmentObject var store: RunStore
+    @Environment(\.dismiss) private var dismiss
+
+    let run: RunEntry
+
+    @State private var runDate: Date
+    @State private var runType: RunType
+    @State private var runTitle: String
+    @State private var runNotes: String
+    @State private var distanceText: String
+    @State private var customRunTypeNames: [String] = CustomRunTypeStorage.load()
+    @State private var selectedCustomType: String
+    @State private var showingPaceCalculator = false
+    
+    // New Interval Builder State
+    @State private var intervals: [IntervalSegment]
+
+    init(run: RunEntry) {
+        self.run = run
+        _runDate = State(initialValue: run.date)
+        _runType = State(initialValue: run.type)
+        _runTitle = State(initialValue: run.title)
+        _runNotes = State(initialValue: run.notes)
+        _distanceText = State(initialValue: run.distanceMiles.map { String($0) } ?? "")
+        _selectedCustomType = State(initialValue: run.customTypeName ?? "")
+        _intervals = State(initialValue: run.intervals ?? [])
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Run Details") {
+                    DatePicker("Date", selection: $runDate, displayedComponents: .date)
+
+                    Picker("Type", selection: $runType) {
+                        ForEach(RunType.allCases) { type in
+                            Text(type.rawValue).tag(type)
+                        }
+                    }
+
+                    if !customRunTypeNames.isEmpty {
+                        Picker("Custom Type", selection: $selectedCustomType) {
+                            Text("None").tag("")
+                            ForEach(customRunTypeNames, id: \.self) { name in
+                                Text(name).tag(name)
+                            }
+                        }
+                    }
+
+                    TextField("Distance (mi)", text: $distanceText)
+                        .keyboardType(.decimalPad)
+                }
+
+                Section("Workout") {
+                    TextField("Workout description", text: $runTitle, axis: .vertical)
+                }
+
+                Section("Workout Structure") {
+                    if runType == .threshold {
+                        IntervalBuilderView(segments: $intervals)
+                    } else {
+                        TextEditor(text: $runNotes)
+                            .frame(minHeight: 80)
+                        
+                        Button("Use Pace Calculator") {
+                            showingPaceCalculator = true
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Edit Run")
+            .scrollDismissesKeyboard(.interactively)
+            .smartTapToDismiss() // <--- SMART DISMISS
+            .onAppear {
+                // Reload in case new custom types were added
+                customRunTypeNames = CustomRunTypeStorage.load()
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel", action: dismiss.callAsFunction)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+                        let distance = Double(normalized)
+                        let customType = selectedCustomType.isEmpty ? nil : selectedCustomType
+
+                        store.updateRun(
+                            run,
+                            date: runDate,
+                            type: runType,
+                            title: runTitle,
+                            notes: runNotes,
+                            distanceMiles: distance,
+                            customTypeName: customType,
+                            intervals: runType == .threshold ? intervals : nil
+                        )
+                        dismiss()
+                    }
+                    .disabled(runTitle.isEmpty)
+                }
+            }
+            .sheet(isPresented: $showingPaceCalculator) {
+                let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+                let distance = Double(normalized) ?? 0
+                let milesInt = max(1, Int(distance.rounded(.toNearestOrEven)))
+
+                PaceCalculatorView(
+                    distanceMiles: milesInt
+                ) { text in
+                    runNotes = text
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Pace Calculator (used by Add/Edit Run)
+
+struct PaceCalculatorView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let distanceMiles: Int
+    /// Callback returns a multi-line text description that matches the goal
+    /// **average pace per mile** across the full distance.
+    let onApply: (String) -> Void
+
+    @State private var goalMinutes: String = ""
+    @State private var goalSeconds: String = ""
+    @State private var outputSplits: [Int] = []   // seconds per mile
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section("Goal Average Pace (per mile)") {
+                    HStack {
+                        TextField("min", text: $goalMinutes)
+                            .keyboardType(.numberPad)
+                            .frame(width: 60)
+                        Text(":")
+                        TextField("sec", text: $goalSeconds)
+                            .keyboardType(.numberPad)
+                            .frame(width: 60)
+                        Text("/mi")
+                    }
+                }
+
+                if !outputSplits.isEmpty {
+                    Section("Negative Splits") {
+                        ForEach(0..<outputSplits.count, id: \.self) { index in
+                            let paceString = formatPace(seconds: outputSplits[index])
+                            HStack {
+                                Text("Mile \(index + 1)")
+                                Spacer()
+                                Text("\(paceString) /mi")
+                            }
+                        }
+                        Text("Splits start slightly slower and finish faster while averaging your goal pace.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Section {
+                    Button("Calculate Negative Splits") {
+                        calculateSplits()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+            .navigationTitle("Pace Calculator")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Use These Splits") {
+                        let lines = outputSplits.enumerated().map { index, seconds in
+                            let paceString = formatPace(seconds: seconds)
+                            return "Mile \(index + 1): \(paceString) /mi"
+                        }
+                        onApply(lines.joined(separator: "\n"))
+                        dismiss()
+                    }
+                    .disabled(outputSplits.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func calculateSplits() {
+        guard
+            distanceMiles > 0,
+            let mins = Int(goalMinutes),
+            let secs = Int(goalSeconds)
+        else { return }
+
+        let goalPaceSeconds = mins * 60 + secs
+        outputSplits = makeNegativeSplits(distance: distanceMiles,
+                                          goalPace: goalPaceSeconds)
+    }
+
+    /// Build negative splits that **average exactly** the desired pace.
+    private func makeNegativeSplits(distance: Int, goalPace: Int) -> [Int] {
+        guard distance > 0 else { return [] }
+
+        let totalTime = goalPace * distance
+
+        // Max deviation of ~3% of goal pace
+        let maxOffset = Int(Double(goalPace) * 0.03)
+
+        var offsets: [Int] = []
+
+        if distance == 1 {
+            offsets = [0]
+        } else {
+            for i in 0..<distance {
+                let t = Double(i) / Double(max(distance - 1, 1)) // 0 → 1
+                let offset = Int(round((-(2 * t - 1) * Double(maxOffset)))) // slower → faster
+                offsets.append(offset)
+            }
+
+            // Adjust offsets so they sum to 0 (so average = goal pace)
+            let sumOffsets = offsets.reduce(0, +)
+            if sumOffsets != 0 {
+                offsets[distance - 1] -= sumOffsets
+            }
+        }
+
+        var splits = offsets.map { goalPace + $0 }
+
+        // Safety: enforce exact total time (handles rounding)
+        let currentTotal = splits.reduce(0, +)
+        let diff = totalTime - currentTotal
+        if diff != 0, let idx = splits.indices.last {
+            splits[idx] += diff
+        }
+
+        return splits
+    }
+
+    private func formatPace(seconds: Int) -> String {
+        let clamped = max(seconds, 0)
+        let m = clamped / 60
+        let s = clamped % 60
+        return String(format: "%d:%02d", m, s)
+    }
+}
+
+// MARK: - Run Detail (Planned / Completed)
+
+struct RunDetailView: View {
+    @EnvironmentObject var store: RunStore
+    @Environment(\.dismiss) private var dismiss
+
+    let run: RunEntry
+    let mode: RunDetailMode
+
+    @State private var postRunNotes: String
+    @State private var showingEditSheet = false
+
+    // New: completion prompt
+    @State private var showingCompletionSheet = false
+    @State private var completionTimeText: String = ""
+    @State private var completionNotesText: String = ""
+
+    init(run: RunEntry, mode: RunDetailMode = .planned) {
+        self.run = run
+        self.mode = mode
+        _postRunNotes = State(initialValue: run.postNotes ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Form {
+                    Section("Run Details") {
+                        HStack {
+                            Text("Date")
+                            Spacer()
+                            Text(run.date.formatted(date: .abbreviated, time: .omitted))
+                                .foregroundColor(.secondary)
+                        }
+
+                        HStack {
+                            Text("Type")
+                            Spacer()
+                            Text(run.displayTypeName)
+                                .foregroundColor(.secondary)
+                        }
+
+                        if let distance = run.distanceMiles {
+                            HStack {
+                                Text("Distance")
+                                Spacer()
+                                Text(String(format: "%.1f mi", distance))
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    Section("Workout") {
+                        Text(run.title)
+                    }
+
+                    // Dynamic Section: Timeline if intervals exist, else standard notes
+                    if let segments = run.intervals, !segments.isEmpty {
+                        Section("Intervals") {
+                            IntervalDisplayView(segments: segments)
+                                .padding(.vertical, 8)
+                        }
+                    } else {
+                        Section("Pace Targets") {
+                            if run.notes.isEmpty {
+                                Text("No notes")
+                                    .foregroundColor(.secondary)
+                            } else {
+                                Text(run.notes)
+                            }
+                        }
+                    }
+
+                    if mode == .completed {
+                        Section("How the run went") {
+                            TextEditor(text: $postRunNotes)
+                                .frame(minHeight: 80)
+                        }
+                    }
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .smartTapToDismiss() // <--- SMART DISMISS
+
+                if mode == .planned {
+                    Button {
+                        // Prompt for time + how it went instead of instant completion
+                        completionTimeText = ""
+                        completionNotesText = ""
+                        showingCompletionSheet = true
+                    } label: {
+                        Label("Mark as Completed", systemImage: "checkmark.circle.fill")
+                            .font(.headline)
+                            .frame(maxWidth: .infinity)
+                            .padding()
+                    }
+                    .background(Color.accentColor)
+                    .foregroundColor(.white)
+                    .cornerRadius(16)
+                    .padding(.horizontal)
+                    .padding(.vertical, 16)
+                    .buttonStyle(BouncyButtonStyle())
+                }
+            }
+            .navigationTitle("Run Details")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    HStack {
+                        Button("Edit") { showingEditSheet = true }
+
+                        // 🔥 Delete is now always available, planned or completed
+                        Button(role: .destructive) {
+                            store.deleteRun(run)
+                            dismiss()
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                    }
+                }
+            }
+            .onChange(of: postRunNotes) { _ in
+                if mode == .completed {
+                    store.updatePostNotes(
+                        run,
+                        postNotes: postRunNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                }
+            }
+            .sheet(isPresented: $showingEditSheet) {
+                EditRunSheet(run: run)
+                    .environmentObject(store)
+            }
+            .sheet(isPresented: $showingCompletionSheet) {
+                NavigationStack {
+                    Form {
+                        Section("Time (optional)") {
+                            TextField("e.g. 45:32 or 1:45:32", text: $completionTimeText)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.numbersAndPunctuation)
+                        }
+
+                        Section("How the run went") {
+                            TextEditor(text: $completionNotesText)
+                                .frame(minHeight: 100)
+                        }
+                    }
+                    .navigationTitle("Complete Run")
+                    .scrollDismissesKeyboard(.interactively)
+                    .smartTapToDismiss() // <--- SMART DISMISS
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Cancel") {
+                                showingCompletionSheet = false
+                            }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Save") {
+                                // Build combined notes (time + notes)
+                                let trimmedTime = completionTimeText
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                let trimmedNotes = completionNotesText
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                                var combined = trimmedNotes
+                                if !trimmedTime.isEmpty {
+                                    if combined.isEmpty {
+                                        combined = "Time: \(trimmedTime)"
+                                    } else {
+                                        combined = "Time: \(trimmedTime)\n\n\(combined)"
+                                    }
+                                }
+
+                                store.markRunCompleted(run)
+                                if !combined.isEmpty {
+                                    store.updatePostNotes(run, postNotes: combined)
+                                }
+
+                                showingCompletionSheet = false
+                                dismiss() // close detail view as well
+                            }
+                            .disabled(
+                                completionTimeText
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .isEmpty &&
+                                completionNotesText
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .isEmpty
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// MARK: - Week Calendar
+
+struct WeekCalendarView: View {
+    @EnvironmentObject var colorManager: RunTypeColorManager
+    @Namespace private var calendarNamespace
+
+    @Binding var selectedDate: Date
+    let weekDates: [Date]
+    var runsForDate: (Date) -> [RunEntry]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(selectedDate.formatted(date: .abbreviated, time: .omitted))
+                .font(.headline)
+                .padding(.horizontal)
+                .contentTransition(.numericText())
+                .animation(.snappy, value: selectedDate)
+
+            HStack(spacing: 12) {
+                ForEach(weekDates, id: \.self) { date in
+                    let runs = runsForDate(date)
+                    let isSelectedDay = isSelected(date)
+
+                    VStack(spacing: 4) {
+                        Text(date.formatted(.dateTime.weekday(.abbreviated)))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+
+                        ZStack {
+                            if isSelectedDay {
+                                Circle()
+                                    .fill(Color.accentColor)
+                                    .matchedGeometryEffect(id: "selectionCircle", in: calendarNamespace)
+                            }
+
+                            Text("\(Calendar.current.component(.day, from: date))")
+                                .font(.headline)
+                                .foregroundColor(isSelectedDay ? .white : .primary)
+                        }
+                        .frame(width: 32, height: 32)
+
+                        HStack(spacing: 2) {
+                            ForEach(Array(runs.prefix(3)), id: \.id) { run in
+                                Circle()
+                                    .fill(colorManager.color(for: run.type))
+                                    .frame(width: 4, height: 4)
+                            }
+                        }
+                        .frame(height: 8)
+                        .opacity(runs.isEmpty ? 0 : 1)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
+                            selectedDate = date
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    private func isSelected(_ date: Date) -> Bool {
+        Calendar.current.isDate(date, inSameDayAs: selectedDate)
+    }
+}
+
+// MARK: - History Tab
+
+struct HistoryView: View {
+    @EnvironmentObject var store: RunStore
+    @EnvironmentObject var colorManager: RunTypeColorManager
+
+    @State private var selectedRunForDetail: RunEntry?
+
+    private var sortedRuns: [RunEntry] {
+        store.completedRuns.sorted { $0.date > $1.date }
+    }
+
+    var body: some View {
+        ZStack {
+            Color(.systemGroupedBackground)
+                .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Completed Runs")
+                    .font(.title2)
+                    .fontWeight(.bold)
+                    .padding(.horizontal)
+
+                if sortedRuns.isEmpty {
+                    Text("No completed runs yet.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal)
+                    Spacer()
+                } else {
+                    List {
+                        ForEach(sortedRuns, id: \.id) { run in
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 20)
+                                    .fill(Color(.systemBackground))
+                                    .shadow(color: Color.black.opacity(0.05), radius: 5, x: 0, y: 2)
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Circle()
+                                            .fill(colorManager.color(for: run.type))
+                                            .frame(width: 8, height: 8)
+
+                                        Text(run.date.formatted(date: .abbreviated, time: .omitted))
+                                            .foregroundColor(.secondary)
+
+                                        Spacer()
+
+                                        Text(run.displayTypeName)
+                                            .foregroundColor(colorManager.color(for: run.type))
+                                            .font(.caption)
+                                            .fontWeight(.semibold)
+                                    }
+
+                                    Text(run.title)
+                                        .font(.headline)
+
+                                    if !run.notes.isEmpty {
+                                        Text(run.notes)
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(3)
+                                    }
+
+                                    if let post = run.postNotes, !post.isEmpty {
+                                        Text(post)
+                                            .font(.caption2)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .padding()
+                            }
+                            .frame(maxWidth: .infinity)
+                            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectedRunForDetail = run }
+                            .swipeActions {
+                                Button(role: .destructive) { store.deleteRun(run) } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .padding(.top)
+        }
+        .sheet(item: $selectedRunForDetail) { run in
+            RunDetailView(run: run, mode: .completed)
+                .environmentObject(store)
+        }
+    }
+}
+
+// MARK: - Stats View & PR selection
+
+struct StatsView: View {
+    @EnvironmentObject var store: RunStore
+    @State private var selectedRunForDetail: RunEntry?
+    @State private var animateChart = false
+
+    @State private var activePRType: PRType?        // run-based PR selection
+    @State private var manualPRType: PRType?        // manual/custom PR
+    @State private var prChoiceType: PRType?        // which PR we're acting on
+    @State private var showingPRChoiceDialog = false
+
+    private struct DayMileage: Identifiable {
+        let id = UUID()
+        let date: Date
+        let miles: Double
+    }
+
+    // Raw mileage per day for the *current* week only
+    private var dailyMileage: [DayMileage] {
+        let calendar = Calendar.current
+        guard let weekStart = calendar.dateInterval(of: .weekOfYear, for: Date())?.start else {
+            return []
+        }
+
+        var results: [DayMileage] = []
+
+        // 7 days in the current week
+        for offset in 0..<7 {
+            guard let date = calendar.date(byAdding: .day, value: offset, to: weekStart) else { continue }
+
+            let totalForDay = store.completedRuns.reduce(0.0) { sum, run in
+                guard calendar.isDate(run.date, inSameDayAs: date),
+                      let d = run.distanceMiles else { return sum }
+                return sum + d
+            }
+
+            results.append(DayMileage(date: date, miles: totalForDay))
+        }
+
+        return results
+    }
+
+    // Cumulative mileage points so the line never drops on off-days
+    private var cumulativeWeekMileagePoints: [DayMileage] {
+        var runningTotal = 0.0
+        var result: [DayMileage] = []
+
+        for day in dailyMileage {
+            runningTotal += day.miles
+            result.append(DayMileage(date: day.date, miles: runningTotal))
+        }
+
+        return result
+    }
+
+    // Simple 3-point moving average on the cumulative line for a smooth curve
+    private var smoothedCumulativePoints: [DayMileage] {
+        let raw = cumulativeWeekMileagePoints
+        guard raw.count >= 3 else { return raw }
+
+        var result: [DayMileage] = []
+
+        for i in 0..<raw.count {
+            let prev = i > 0 ? raw[i - 1].miles : raw[i].miles
+            let curr = raw[i].miles
+            let next = i < raw.count - 1 ? raw[i + 1].miles : raw[i].miles
+
+            let smoothed = (prev + curr + next) / 3.0
+            result.append(DayMileage(date: raw[i].date, miles: smoothed))
+        }
+
+        return result
+    }
+
+    private var currentWeekMileage: Double {
+        cumulativeWeekMileagePoints.last?.miles ?? 0
+    }
+
+    // Total mileage for the previous week (Sun–Sat)
+    private var lastWeekMileage: Double {
+        let calendar = Calendar.current
+
+        guard let lastWeekAnchor = calendar.date(byAdding: .weekOfYear, value: -1, to: Date()),
+              let lastWeekInterval = calendar.dateInterval(of: .weekOfYear, for: lastWeekAnchor) else {
+            return 0
+        }
+
+        let start = lastWeekInterval.start
+        let end = lastWeekInterval.end
+
+        return store.completedRuns.reduce(0.0) { sum, run in
+            guard let d = run.distanceMiles,
+                  run.date >= start,
+                  run.date < end else { return sum }
+            return sum + d
+        }
+    }
+
+    // Y-axis max so the chart looks "zoomed out" and less steep
+    private var yAxisMax: Double {
+        let maxDataValue = cumulativeWeekMileagePoints.map { $0.miles }.max() ?? 0
+        let maxValue = max(maxDataValue, lastWeekMileage)
+
+        guard maxValue > 0 else { return 10 }
+
+        // OLD: let scaled = maxValue * 2.0
+        // NEW: Add 20% headroom so it fills the chart but doesn't clip
+        let scaled = maxValue * 1.2
+
+        let rounded = ceil(scaled / 5.0) * 5.0
+        return max(rounded, 10)
+    }
+
+    // Tick marks for the y-axis
+    private var yAxisTicks: [Double] {
+        let tickCount = 4
+        guard yAxisMax > 0 else { return [0, 2.5, 5, 7.5, 10] }
+
+        let step = yAxisMax / Double(tickCount)
+        return (0...tickCount).map { Double($0) * step }
+    }
+
+    var body: some View {
+        ZStack {
+            Color(.systemGroupedBackground)
+                .ignoresSafeArea()
+
+            VStack(alignment: .leading, spacing: 16) {
+                // Header
+                HStack {
+                    Text("Stats & Personal Records")
+                        .font(.title2)
+                        .fontWeight(.bold)
+                    Spacer()
+                }
+                .padding(.horizontal)
+                .padding(.top, 8)
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 32) {
+
+                        // Minimal line chart: smooth cumulative week + dashed last-week line
+                        VStack(alignment: .leading, spacing: 12) {
+
+                            // Text above the graph with this week's mileage
+                            Text("This Week: \(String(format: "%.1f", currentWeekMileage)) mi")
+                                .font(.title3)
+                                .fontWeight(.semibold)
+                                .contentTransition(.numericText(value: currentWeekMileage))
+
+                            Chart {
+                                // Smooth curved cumulative line
+                                ForEach(smoothedCumulativePoints) { day in
+                                    LineMark(
+                                        x: .value("Day", day.date),
+                                        y: .value("Miles", day.miles)
+                                    )
+                                    .interpolationMethod(.catmullRom)
+                                    .lineStyle(
+                                        StrokeStyle(
+                                            lineWidth: 3,
+                                            lineCap: .round
+                                        )
+                                    )
+                                }
+
+                                // Dashed horizontal line at last week's total mileage
+                                if lastWeekMileage > 0 {
+                                    RuleMark(
+                                        y: .value("Last Week", lastWeekMileage)
+                                    )
+                                    .lineStyle(
+                                        StrokeStyle(
+                                            lineWidth: 1,
+                                            dash: [4, 4]
+                                        )
+                                    )
+                                    .foregroundStyle(Color.gray.opacity(0.35))
+                                }
+                            }
+                            .chartYScale(domain: 0...yAxisMax)
+                            .chartYAxis {
+                                AxisMarks(position: .leading, values: yAxisTicks) { value in
+                                    AxisGridLine()
+                                    AxisValueLabel {
+                                        if let v = value.as(Double.self) {
+                                            Text("\(Int(v.rounded()))")
+                                                .font(.caption)
+                                        }
+                                    }
+                                }
+                            }
+                            .chartXAxis {
+                                AxisMarks(values: cumulativeWeekMileagePoints.map { $0.date }) { value in
+                                    AxisValueLabel {
+                                        if let date = value.as(Date.self) {
+                                            Text(shortDayLabel(for: date))
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                }
+                            }
+                            .foregroundStyle(Color.cyan)
+                            .frame(height: 200)
+                            .opacity(animateChart ? 1 : 0)
+                            .offset(y: animateChart ? 0 : 20)
+                        }
+                        .padding(.horizontal)
+
+                        // PRs
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Personal Records")
+                                .font(.headline)
+
+                            if store.personalRecords.isEmpty && (store.prTimes.isEmpty) {
+                                Text("No personal records yet.")
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            ForEach(PRType.allCases.indices, id: \.self) { index in
+                                let type = PRType.allCases[index]
+                                let run = store.prRun(for: type)
+                                let timeOnly = store.prTime(for: type)
+                                let hasAnyPR = (run != nil) || ((timeOnly ?? "").isEmpty == false)
+
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(type.displayName)
+                                            .font(.body)
+                                            .fontWeight(.semibold)
+
+                                        if let run = run {
+                                            Text(run.title)
+                                                .font(.subheadline)
+
+                                            Text(prSubtitle(for: run, type: type))
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        } else if let t = timeOnly, !t.isEmpty {
+                                            Text("Custom PR")
+                                                .font(.subheadline)
+
+                                            Text(t)
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        } else {
+                                            Text("Not set")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+
+                                    Spacer()
+
+                                    Button {
+                                        prChoiceType = type
+                                        showingPRChoiceDialog = true
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: hasAnyPR ? "pencil" : "plus.circle")
+                                            Text(hasAnyPR ? "Edit PR" : "Set PR")
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .clipShape(Capsule())
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    if let run = store.prRun(for: type) {
+                                        selectedRunForDetail = run
+                                    }
+                                }
+
+                                if index < PRType.allCases.count - 1 {
+                                    Divider()
+                                }
+                            }
+                        }
+                        .padding(.horizontal)
+                        .padding(.bottom, 24)
+                    }
+                }
+            }
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.8)) {
+                animateChart = true
+            }
+        }
+        .sheet(item: $selectedRunForDetail) { run in
+            RunDetailView(run: run, mode: .completed)
+                .environmentObject(store)
+        }
+        .sheet(item: $activePRType) { type in
+            PRSelectionSheet(prType: type)
+                .environmentObject(store)
+        }
+        .sheet(item: $manualPRType) { type in
+            ManualPRSheet(prType: type)
+                .environmentObject(store)
+        }
+        .confirmationDialog(
+            "Set PR",
+            isPresented: $showingPRChoiceDialog,
+            titleVisibility: .visible
+        ) {
+            Button("Choose from completed run") {
+                if let type = prChoiceType {
+                    activePRType = type
+                }
+            }
+            Button("Enter custom PR") {
+                if let type = prChoiceType {
+                    manualPRType = type
+                }
+            }
+            Button("Cancel", role: .cancel) { }
+        }
+    }
+
+    private func shortDayLabel(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "E"   // Sun, Mon, Tue...
+        return formatter.string(from: date)
+    }
+
+    private func prSubtitle(for run: RunEntry, type: PRType) -> String {
+        var pieces: [String] = []
+
+        if let time = store.prTime(for: type), !time.isEmpty {
+            pieces.append(time)
+        }
+
+        if let d = run.distanceMiles {
+            pieces.append(String(format: "%.1f mi", d))
+        }
+
+        pieces.append(run.date.formatted(date: .abbreviated, time: .omitted))
+
+        return pieces.joined(separator: " · ")
+    }
+}
+
+// MARK: - PR Selection Sheet (with time prompt, run-based)
+
+struct PRSelectionSheet: View {
+    @EnvironmentObject var store: RunStore
+    @Environment(\.dismiss) private var dismiss
+
+    let prType: PRType
+
+    @State private var runAwaitingTime: RunEntry?
+    @State private var timeText: String = ""
+
+    private var runs: [RunEntry] {
+        store.completedRuns.sorted { $0.date > $1.date }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(runs, id: \.id) { run in
+                    Button {
+                        // When a run is tapped, prompt for a time
+                        runAwaitingTime = run
+                        timeText = store.prTime(for: prType) ?? ""
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(run.title)
+                                    .font(.body)
+
+                                Text(subtitle(for: run))
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Spacer()
+
+                            if store.prRun(for: prType)?.id == run.id {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundColor(.accentColor)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Select \(prType.displayName)")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    if store.prRun(for: prType) != nil || (store.prTime(for: prType) ?? "").isEmpty == false {
+                        Button("Clear") {
+                            store.clearPR(for: prType)
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            // Secondary sheet to enter PR time
+            .sheet(item: $runAwaitingTime) { run in
+                NavigationStack {
+                    Form {
+                        Section("PR Time") {
+                            TextField("Time (e.g. 22:15)", text: $timeText)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.numbersAndPunctuation)
+                        }
+
+                        Section("Run") {
+                            Text(run.title)
+                            Text(subtitle(for: run))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .navigationTitle("Set \(prType.displayName) PR")
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Cancel") {
+                                runAwaitingTime = nil
+                            }
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Save") {
+                                store.setPR(run, for: prType)
+                                store.setPRTime(
+                                    timeText.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    for: prType
+                                )
+                                runAwaitingTime = nil
+                                dismiss()
+                            }
+                            .disabled(timeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func subtitle(for run: RunEntry) -> String {
+        var pieces: [String] = []
+        if let d = run.distanceMiles {
+            pieces.append(String(format: "%.1f mi", d))
+        }
+        pieces.append(run.date.formatted(date: .abbreviated, time: .omitted))
+        return pieces.joined(separator: " · ")
+    }
+}
+
+// MARK: - Manual / Custom PR Sheet (not attached to a run)
+
+struct ManualPRSheet: View {
+    @EnvironmentObject var store: RunStore
+    @Environment(\.dismiss) private var dismiss
+
+    let prType: PRType
+
+    @State private var timeText: String = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("\(prType.displayName) PR") {
+                    TextField("Time (e.g. 1:45:32)", text: $timeText)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.numbersAndPunctuation)
+                }
+
+                if let run = store.prRun(for: prType) {
+                    Section("Currently linked run") {
+                        Text(run.title)
+                        Text(run.date.formatted(date: .abbreviated, time: .omitted))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Custom \(prType.displayName) PR")
+            .onAppear {
+                timeText = store.prTime(for: prType) ?? ""
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        let trimmed = timeText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                        if trimmed.isEmpty {
+                            // Clear everything for this PR
+                            store.clearPR(for: prType)
+                        } else {
+                            // Make it a purely manual PR: no linked run, just time
+                            store.clearPR(for: prType)
+                            store.setPRTime(trimmed, for: prType)
+                        }
+
+                        dismiss()
+                    }
+                    .disabled(timeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Settings View (Run Types, Data Reset, Appearance)
+
+struct SettingsView: View {
+    @EnvironmentObject var store: RunStore
+    @EnvironmentObject var colorManager: RunTypeColorManager
+
+    @AppStorage("appearanceOption")
+    private var appearanceOptionRaw: String = AppearanceOption.system.rawValue
+
+    @State private var showClearAlert = false
+    @State private var showClearedConfirmation = false
+
+    // Still load custom run type names so you can delete existing ones
+    @State private var customRunTypeNames: [String] = CustomRunTypeStorage.load()
+
+    private var appearanceOption: AppearanceOption {
+        AppearanceOption(rawValue: appearanceOptionRaw) ?? .system
+    }
+
+    var body: some View {
+        Form {
+            runTypesSection
+            appearanceSection
+            dataSection
+        }
+        .navigationTitle("Settings")
+        .onChange(of: customRunTypeNames) { newValue in
+            CustomRunTypeStorage.save(newValue)
+        }
+    }
+
+    private var runTypesSection: some View {
+        Section("Run Types & Colors") {
+            // Default run types with color pickers
+            ForEach(RunType.allCases) { type in
+                HStack {
+                    Text(type.rawValue)
+                    Spacer()
+                    ColorPicker("Color", selection: colorManager.binding(for: type))
+                        .labelsHidden()
+                }
+            }
+
+            // Existing custom run type names (can delete, but not add new)
+            if !customRunTypeNames.isEmpty {
+                ForEach(customRunTypeNames, id: \.self) { name in
+                    HStack {
+                        Text(name)
+                        Spacer()
+                        Button(role: .destructive) {
+                            customRunTypeNames.removeAll { $0 == name }
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                    }
+                }
+            }
+
+            Text("Customize colors for each default run type. Existing custom types can be removed here.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var dataSection: some View {
+        Section("Data") {
+            Button(role: .destructive) {
+                showClearAlert = true
+            } label: {
+                Label("Clear All Data", systemImage: "trash")
+            }
+            .alert("Clear All Data?",
+                   isPresented: $showClearAlert) {
+                Button("Cancel", role: .cancel) { }
+                Button("Clear", role: .destructive) {
+                    // Clear everything in the store
+                    store.runsByDate = [:]
+                    store.completedRuns = []
+                    store.personalRecords = [:]
+                    store.prTimes = [:]
+                    showClearedConfirmation = true
+                }
+            } message: {
+                Text("This will delete all saved runs and PRs. This action cannot be undone.")
+            }
+            .alert("Data Cleared",
+                   isPresented: $showClearedConfirmation) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text("All runs and personal records have been removed.")
+            }
+
+            Text("Reset your Run Log data.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var appearanceSection: some View {
+        Section("Appearance") {
+            Picker("Appearance", selection: $appearanceOptionRaw) {
+                ForEach(AppearanceOption.allCases) { option in
+                    Text(option.label).tag(option.rawValue)
+                }
+            }
+        }
+    }
+}
+
+#Preview {
+    ContentView()
+}
