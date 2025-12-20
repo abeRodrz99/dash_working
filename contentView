@@ -10,6 +10,35 @@ import Combine
 import Charts
 import UIKit
 
+// MARK: - Extensions
+
+extension Color {
+    init(hex: String) {
+        let hex = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var int: UInt64 = 0
+        Scanner(string: hex).scanHexInt64(&int)
+        let a, r, g, b: UInt64
+        switch hex.count {
+        case 3: // RGB (12-bit)
+            (a, r, g, b) = (255, (int >> 8) * 17, (int >> 4 & 0xF) * 17, (int & 0xF) * 17)
+        case 6: // RGB (24-bit)
+            (a, r, g, b) = (255, int >> 16, int >> 8 & 0xFF, int & 0xFF)
+        case 8: // ARGB (32-bit)
+            (a, r, g, b) = (int >> 24, int >> 16 & 0xFF, int >> 8 & 0xFF, int & 0xFF)
+        default:
+            (a, r, g, b) = (1, 1, 1, 0)
+        }
+
+        self.init(
+            .sRGB,
+            red: Double(r) / 255,
+            green: Double(g) / 255,
+            blue:  Double(b) / 255,
+            opacity: Double(a) / 255
+        )
+    }
+}
+
 // MARK: - Interval Models
 
 enum IntervalSegmentType: String, Codable, CaseIterable, Identifiable {
@@ -548,7 +577,6 @@ struct IntervalRepeatSheet: View {
             .navigationTitle("Add Repeat Set")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
-            // Removed .smartTapToDismiss() here
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
@@ -561,6 +589,14 @@ struct IntervalRepeatSheet: View {
                     .fontWeight(.bold)
                     .disabled(workDuration.isEmpty)
                 }
+                
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                    .fontWeight(.bold)
+                }
             }
         }
     }
@@ -568,7 +604,7 @@ struct IntervalRepeatSheet: View {
     private func generateBlock() {
         var newSubSegments: [IntervalSegment] = []
         
-        // Add Work
+        // Work
         let work = IntervalSegment(
             type: .work,
             duration: workDuration,
@@ -576,7 +612,7 @@ struct IntervalRepeatSheet: View {
         )
         newSubSegments.append(work)
         
-        // Add Recovery (only if duration is provided)
+        // Recovery
         if !recoveryDuration.isEmpty {
             let recovery = IntervalSegment(
                 type: .recovery,
@@ -586,11 +622,11 @@ struct IntervalRepeatSheet: View {
             newSubSegments.append(recovery)
         }
         
-        // Create the Container Segment
+        // Block
         let block = IntervalSegment(
             type: .repeatBlock,
-            duration: "", // Not used for blocks
-            target: "",   // Not used for blocks
+            duration: "",
+            target: "",
             repeatCount: repeatCount,
             subSegments: newSubSegments
         )
@@ -713,7 +749,7 @@ struct IntervalBuilderView: View {
                             .font(.caption.weight(.bold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(Color.primary) // Black/White contrast
+                            .background(Color.primary)
                             .foregroundColor(Color(.systemBackground))
                             .clipShape(Capsule())
                     }
@@ -741,6 +777,15 @@ struct IntervalBuilderView: View {
                 .padding(.horizontal, 2)
             }
             .padding(.top, 4)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                }
+                .fontWeight(.bold)
+            }
         }
         .sheet(isPresented: $showingRepeatSheet) {
             IntervalRepeatSheet { newBlock in
@@ -1066,16 +1111,9 @@ struct RunLogScreen: View {
                 .environmentObject(store)
         }
         .sheet(isPresented: $showingAddRunSheet) {
-            #if canImport(SwiftUI)
-            // Placeholder to avoid build error if AddRunSheet is not defined in this target
-            VStack(spacing: 12) {
-                Text("AddRunSheet missing")
-                Text("Create AddRunSheet(initialDate:onSave:) to enable adding runs.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
-            #endif
+            AddRunSheet(initialDate: selectedDate)
+                .environmentObject(store)
+                .presentationDetents([.medium, .large])
         }
     }
 
@@ -1142,7 +1180,7 @@ fileprivate struct WeekRunsListView: View {
                             Divider()
                                 .padding(.horizontal)
                                 .padding(.vertical, 8)
-
+                            
                             Text("Completed")
                                 .font(.caption)
                                 .fontWeight(.bold)
@@ -1189,7 +1227,7 @@ fileprivate struct WeekRunsListView: View {
                             }
                         }
                     }
-
+                    
                     if plannedGroups.isEmpty && completedGroups.isEmpty {
                         Text("No runs this week yet.")
                             .font(.subheadline)
@@ -1312,6 +1350,162 @@ struct RunCardView: View {
     }
 }
 
+// MARK: - Add Run Sheet
+
+struct AddRunSheet: View {
+    @EnvironmentObject var store: RunStore
+    @Environment(\.dismiss) private var dismiss
+
+    let initialDate: Date
+
+    @State private var runDate: Date
+    @State private var runType: RunType = .easy
+    @State private var runNotes: String = ""
+    @State private var distanceText: String = ""
+    @State private var customRunTypeNames: [String] = CustomRunTypeStorage.load()
+    @State private var selectedCustomType: String = ""
+    @State private var showingPaceCalculator = false
+    
+    // New Interval Builder State
+    @State private var intervals: [IntervalSegment] = []
+
+    init(initialDate: Date) {
+        self.initialDate = initialDate
+        _runDate = State(initialValue: initialDate)
+    }
+
+    /// Auto-generated run name
+    private var generatedTitle: String {
+        // 1. SMART INTERVAL NAMING
+        if runType == .threshold, let block = intervals.first(where: { $0.type == .repeatBlock }) {
+            let count = block.repeatCount
+            let workDuration = block.subSegments.first(where: { $0.type == .work })?.duration ?? ""
+            
+            if workDuration.isEmpty {
+                return "\(count)x Interval Run"
+            } else {
+                return "\(count)x\(workDuration) Interval Run"
+            }
+        }
+
+        // 2. STANDARD NAMING (Distance + Type)
+        let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+        let distance = Double(normalized)
+
+        let baseTypeName: String
+        if !selectedCustomType.isEmpty {
+            baseTypeName = selectedCustomType
+        } else {
+            switch runType {
+            case .easy:      baseTypeName = "Easy Run"
+            case .long:      baseTypeName = "Long Run"
+            case .tempo:     baseTypeName = "Tempo Run"
+            case .threshold: baseTypeName = "Interval Run"
+            case .other:     baseTypeName = "Run"
+            }
+        }
+
+        if let d = distance, d > 0 {
+            let whole = floor(d)
+            let isInteger = abs(d - whole) < 0.01
+            let distanceString: String = isInteger ? String(Int(whole)) : String(format: "%.1f", d)
+            let unit = (abs(d - 1.0) < 0.01) ? "Mile" : "Miles"
+            return "\(distanceString) \(unit) \(baseTypeName)"
+        } else {
+            return baseTypeName
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Run Details") {
+                    DatePicker("Date", selection: $runDate, displayedComponents: .date)
+
+                    Picker("Type", selection: $runType) {
+                        ForEach(RunType.allCases) { type in
+                            Text(type.rawValue).tag(type)
+                        }
+                    }
+
+                    if !customRunTypeNames.isEmpty {
+                        Picker("Custom Type", selection: $selectedCustomType) {
+                            Text("None").tag("")
+                            ForEach(customRunTypeNames, id: \.self) { name in
+                                Text(name).tag(name)
+                            }
+                        }
+                    }
+
+                    TextField("Distance (mi)", text: $distanceText)
+                        .keyboardType(.decimalPad)
+                }
+
+                Section("Workout Structure") {
+                    if runType == .threshold {
+                        IntervalBuilderView(segments: $intervals)
+                    } else {
+                        TextEditor(text: $runNotes)
+                            .frame(minHeight: 80)
+                        
+                        Button("Use Pace Calculator") {
+                            showingPaceCalculator = true
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Add Run")
+            .scrollDismissesKeyboard(.interactively)
+            .onAppear {
+                customRunTypeNames = CustomRunTypeStorage.load()
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel", action: dismiss.callAsFunction)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Save") {
+                        let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+                        let distance = Double(normalized)
+                        let customType = selectedCustomType.isEmpty ? nil : selectedCustomType
+
+                        store.addRun(
+                            date: runDate,
+                            type: runType,
+                            title: generatedTitle,
+                            notes: runNotes,
+                            distanceMiles: distance,
+                            customTypeName: customType,
+                            intervals: runType == .threshold ? intervals : nil
+                        )
+                        dismiss()
+                    }
+                }
+                
+                // Keyboard "Done" button
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                    .fontWeight(.bold)
+                }
+            }
+            .sheet(isPresented: $showingPaceCalculator) {
+                let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
+                let distance = Double(normalized) ?? 0
+                let milesInt = max(1, Int(distance.rounded(.toNearestOrEven)))
+
+                PaceCalculatorView(
+                    distanceMiles: milesInt
+                ) { text in
+                    runNotes = text
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Edit Run Sheet
 
 struct EditRunSheet: View {
@@ -1415,6 +1609,15 @@ struct EditRunSheet: View {
                     }
                     .disabled(runTitle.isEmpty)
                 }
+                
+                // Keyboard "Done" button
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                    .fontWeight(.bold)
+                }
             }
             .sheet(isPresented: $showingPaceCalculator) {
                 let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
@@ -1499,6 +1702,15 @@ struct PaceCalculatorView: View {
                         dismiss()
                     }
                     .disabled(outputSplits.isEmpty)
+                }
+                
+                // Keyboard "Done" button
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                    .fontWeight(.bold)
                 }
             }
         }
@@ -1644,7 +1856,17 @@ struct RunDetailView: View {
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                // Removed .smartTapToDismiss() here
+                
+                // Keyboard "Done" button
+                .toolbar {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("Done") {
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        }
+                        .fontWeight(.bold)
+                    }
+                }
 
                 if mode == .planned {
                     Button {
@@ -1752,6 +1974,15 @@ struct RunDetailView: View {
                                 completionNotesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             )
                         }
+                        
+                        // Keyboard "Done" button
+                        ToolbarItemGroup(placement: .keyboard) {
+                            Spacer()
+                            Button("Done") {
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            }
+                            .fontWeight(.bold)
+                        }
                     }
                 }
             }
@@ -1777,8 +2008,9 @@ struct WeekCalendarView: View {
                 .contentTransition(.numericText())
                 .animation(.snappy, value: selectedDate)
 
-            HStack(spacing: 12) {
-                ForEach(weekDates, id: \.self) { date in
+            // Changed spacing to 0 to manually insert dividers
+            HStack(spacing: 0) {
+                ForEach(Array(weekDates.enumerated()), id: \.element) { index, date in
                     let runs = runsForDate(date)
                     let isSelectedDay = isSelected(date)
 
@@ -1810,12 +2042,19 @@ struct WeekCalendarView: View {
                         .frame(height: 8)
                         .opacity(runs.isEmpty ? 0 : 1)
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity) // Ensures equal spacing
                     .contentShape(Rectangle())
                     .onTapGesture {
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.7)) {
                             selectedDate = date
                         }
+                    }
+                    
+                    // Subtle Divider between days
+                    if index < weekDates.count - 1 {
+                        Rectangle()
+                            .fill(Color.secondary.opacity(0.15))
+                            .frame(width: 1, height: 35) // Thin vertical line
                     }
                 }
             }
@@ -2367,6 +2606,15 @@ struct PRSelectionSheet: View {
                             }
                             .disabled(timeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
+                        
+                        // Keyboard "Done" button
+                        ToolbarItemGroup(placement: .keyboard) {
+                            Spacer()
+                            Button("Done") {
+                                UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                            }
+                            .fontWeight(.bold)
+                        }
                     }
                 }
             }
@@ -2437,6 +2685,15 @@ struct ManualPRSheet: View {
                         dismiss()
                     }
                     .disabled(timeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                
+                // Keyboard "Done" button
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                    .fontWeight(.bold)
                 }
             }
         }
@@ -2555,4 +2812,3 @@ struct SettingsView: View {
 #Preview {
     ContentView()
 }
-
