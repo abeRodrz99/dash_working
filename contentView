@@ -896,7 +896,6 @@ private enum SwipeDirection {
 }
 
 // MARK: - Main Screen (swipable weeks + animation)
-
 struct RunLogScreen: View {
     @EnvironmentObject var store: RunStore
     @EnvironmentObject var colorManager: RunTypeColorManager
@@ -942,6 +941,37 @@ struct RunLogScreen: View {
                 removal: .move(edge: .trailing).combined(with: .opacity)
             )
         }
+    }
+    
+    // MARK: - Sorting Logic
+    
+    // Splits the week's runs into (Planned, Completed), both grouped by Date
+    private var organizedWeekRuns: (planned: [(Date, [RunEntry])], completed: [(Date, [RunEntry])]) {
+        var planned: [(Date, [RunEntry])] = []
+        var completed: [(Date, [RunEntry])] = []
+
+        for date in weekDates {
+            let key = RunStore.key(for: date)
+            if let runs = store.runsByDate[key], !runs.isEmpty {
+                // Sort runs by time of day to ensure order within the day
+                let sortedRuns = runs.sorted { $0.date < $1.date }
+                
+                let dayPlanned = sortedRuns.filter { run in
+                    !store.completedRuns.contains(where: { $0.id == run.id })
+                }
+                let dayCompleted = sortedRuns.filter { run in
+                    store.completedRuns.contains(where: { $0.id == run.id })
+                }
+                
+                if !dayPlanned.isEmpty {
+                    planned.append((date, dayPlanned))
+                }
+                if !dayCompleted.isEmpty {
+                    completed.append((date, dayCompleted))
+                }
+            }
+        }
+        return (planned, completed)
     }
 
     var body: some View {
@@ -1020,24 +1050,78 @@ struct RunLogScreen: View {
 
                         ScrollView {
                             VStack(alignment: .leading, spacing: 14) {
-                                ForEach(weekDates, id: \.self) { date in
-                                    let key = RunStore.key(for: date)
-                                    let runs = store.runsByDate[key] ?? []
+                                let (plannedGroups, completedGroups) = organizedWeekRuns
+                                
+                                // 1. Planned Runs (Top of list)
+                                ForEach(plannedGroups, id: \.0) { (date, runs) in
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text(formatted(date))
+                                            .font(.subheadline)
+                                            .fontWeight(.semibold)
+                                            .padding(.horizontal)
 
-                                    if !runs.isEmpty {
+                                        ForEach(runs, id: \.id) { run in
+                                            RunCardView(run: run, isCompleted: false)
+                                                .padding(.horizontal)
+                                                .onTapGesture {
+                                                    selectedRunMode = .planned
+                                                    selectedRunForDetail = run
+                                                }
+                                                .contextMenu {
+                                                    Button(role: .destructive) {
+                                                        withAnimation {
+                                                            store.deleteRun(run)
+                                                        }
+                                                    } label: {
+                                                        Label("Delete Run", systemImage: "trash")
+                                                    }
+                                                }
+                                                .transition(.asymmetric(
+                                                    insertion: .scale(scale: 0.9).combined(with: .opacity),
+                                                    removal: .scale(scale: 0.8).combined(with: .opacity)
+                                                ))
+                                        }
+                                        .padding(.top, 4)
+                                    }
+                                }
+                                
+                                // 2. Completed Runs (Bottom of list)
+                                if !completedGroups.isEmpty {
+                                    // Visual separation if we have both planned and completed
+                                    if !plannedGroups.isEmpty {
+                                        Divider()
+                                            .padding(.horizontal)
+                                            .padding(.vertical, 8)
+                                        
+                                        Text("Completed")
+                                            .font(.caption)
+                                            .fontWeight(.bold)
+                                            .foregroundColor(.secondary)
+                                            .textCase(.uppercase)
+                                            .padding(.horizontal)
+                                    } else {
+                                        // If only completed runs exist, still label them clearly
+                                        Text("Completed")
+                                            .font(.caption)
+                                            .fontWeight(.bold)
+                                            .foregroundColor(.secondary)
+                                            .textCase(.uppercase)
+                                            .padding(.horizontal)
+                                    }
+
+                                    ForEach(completedGroups, id: \.0) { (date, runs) in
                                         VStack(alignment: .leading, spacing: 8) {
                                             Text(formatted(date))
                                                 .font(.subheadline)
                                                 .fontWeight(.semibold)
+                                                .foregroundColor(.secondary) // Slightly dimmed for history
                                                 .padding(.horizontal)
 
                                             ForEach(runs, id: \.id) { run in
-                                                let isCompleted = store.completedRuns.contains { $0.id == run.id }
-
-                                                RunCardView(run: run, isCompleted: isCompleted)
+                                                RunCardView(run: run, isCompleted: true)
                                                     .padding(.horizontal)
                                                     .onTapGesture {
-                                                        selectedRunMode = isCompleted ? .completed : .planned
+                                                        selectedRunMode = .completed
                                                         selectedRunForDetail = run
                                                     }
                                                     .contextMenu {
@@ -1049,17 +1133,18 @@ struct RunLogScreen: View {
                                                             Label("Delete Run", systemImage: "trash")
                                                         }
                                                     }
+                                                    .transition(.asymmetric(
+                                                        insertion: .scale(scale: 0.9).combined(with: .opacity),
+                                                        removal: .scale(scale: 0.8).combined(with: .opacity)
+                                                    ))
                                             }
-                                            .transition(.asymmetric(
-                                                insertion: .scale(scale: 0.9).combined(with: .opacity),
-                                                removal: .scale(scale: 0.8).combined(with: .opacity)
-                                            ))
+                                            .padding(.top, 4)
                                         }
-                                        .padding(.top, 4)
                                     }
                                 }
                                 
-                                if weekDates.allSatisfy({ (store.runsByDate[RunStore.key(for: $0)] ?? []).isEmpty }) {
+                                // Empty State
+                                if plannedGroups.isEmpty && completedGroups.isEmpty {
                                     Text("No runs this week yet.")
                                         .font(.subheadline)
                                         .foregroundColor(.secondary)
@@ -1068,6 +1153,7 @@ struct RunLogScreen: View {
                                 }
                             }
                             .animation(.spring(response: 0.4, dampingFraction: 0.8), value: store.runsByDate)
+                            .padding(.bottom, 24)
                         }
                     }
                 }
