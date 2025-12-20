@@ -1195,7 +1195,7 @@ struct RunCardView: View {
     let isCompleted: Bool
     @EnvironmentObject var colorManager: RunTypeColorManager
 
-    // Helper to generate the text summary for intervals
+    // Helper to generate the text summary for intervals OR standard notes
     private var workoutDescription: String {
         // 1. If we have structured intervals, generate a smart summary
         if let intervals = run.intervals, !intervals.isEmpty {
@@ -1232,7 +1232,17 @@ struct RunCardView: View {
         }
         
         // 2. Fallback to standard notes for non-interval runs
-        return run.notes
+        // NEW: Format these as bullet points too for consistency
+        if run.notes.isEmpty { return "" }
+        
+        let noteLines = run.notes.components(separatedBy: .newlines)
+        let bulletedLines = noteLines.compactMap { line -> String? in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty { return nil }
+            return "• " + trimmed
+        }
+        
+        return bulletedLines.joined(separator: "\n")
     }
 
     var body: some View {
