@@ -909,14 +909,20 @@ struct RunLogScreen: View {
     private let maxAdvanceWeeks = 2
     @State private var swipeDirection: SwipeDirection = .forward
 
+    // The point in time we are looking at (shifts by 7 days per swipe)
     private var weekAnchor: Date {
         Calendar.current.date(byAdding: .weekOfYear, value: weekOffset, to: Date()) ?? Date()
     }
 
+    // NEW: Calculates the actual start of the week (e.g., Sunday) for the anchor date
+    private var weekStartDate: Date {
+        Calendar.current.dateInterval(of: .weekOfYear, for: weekAnchor)?.start ?? weekAnchor
+    }
+
+    // Uses the fixed start date so the whole week is consistent
     private var weekDates: [Date] {
         let calendar = Calendar.current
-        let start = calendar.dateInterval(of: .weekOfYear, for: weekAnchor)!.start
-        return (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
+        return (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: weekStartDate) }
     }
 
     private var weekTitle: String {
@@ -1044,7 +1050,8 @@ struct RunLogScreen: View {
                     .padding(.bottom, 8)
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Runs for Week of \(formatted(weekAnchor))")
+                        // FIXED: Uses weekStartDate instead of weekAnchor
+                        Text("Runs for Week of \(formatted(weekStartDate))")
                             .font(.headline)
                             .padding(.horizontal)
 
