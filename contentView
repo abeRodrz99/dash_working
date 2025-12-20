@@ -10,44 +10,6 @@ import Combine
 import Charts
 import UIKit
 
-// MARK: - Smart Keyboard Dismissal (Fix for Hit Box Issues)
-
-/// A background view that listens for taps without blocking interaction with buttons/pickers
-struct BackgroundTapClicker: UIViewRepresentable {
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
-        // 🔥 This is the key: It allows the tap to pass through to the Picker/Button
-        tap.cancelsTouchesInView = false
-        view.addGestureRecognizer(tap)
-        return view
-    }
-
-    func updateUIView(_ uiView: UIView, context: Context) {}
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    class Coordinator: NSObject {
-        @objc func tapped() {
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        }
-    }
-}
-
-extension View {
-    /// Adds a background tap gesture that dismisses keyboard WITHOUT blocking buttons
-    func smartTapToDismiss() -> some View {
-        self.background(BackgroundTapClicker())
-    }
-    
-    // Simple helper if called manually
-    func hideKeyboard() {
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-    }
-}
-
 // MARK: - Interval Models
 
 enum IntervalSegmentType: String, Codable, CaseIterable, Identifiable {
@@ -586,7 +548,7 @@ struct IntervalRepeatSheet: View {
             .navigationTitle("Add Repeat Set")
             .navigationBarTitleDisplayMode(.inline)
             .scrollDismissesKeyboard(.interactively)
-            .smartTapToDismiss() // <--- SMART DISMISS
+            // Removed .smartTapToDismiss() here
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { dismiss() }
@@ -1285,12 +1247,8 @@ struct AddRunSheet: View {
     /// Auto-generated run name
     private var generatedTitle: String {
         // 1. SMART INTERVAL NAMING
-        // If this is an Interval run and contains a Repeat Block, name it by the repeats (e.g. "6x400m Interval Run")
         if runType == .threshold, let block = intervals.first(where: { $0.type == .repeatBlock }) {
             let count = block.repeatCount
-            
-            // Find the 'work' segment inside to get the distance (e.g. "400m")
-            // Default to "Interval" if the user hasn't typed a duration yet.
             let workDuration = block.subSegments.first(where: { $0.type == .work })?.duration ?? ""
             
             if workDuration.isEmpty {
@@ -1301,11 +1259,9 @@ struct AddRunSheet: View {
         }
 
         // 2. STANDARD NAMING (Distance + Type)
-        // Normalize distance text (handle commas)
         let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
         let distance = Double(normalized)
 
-        // Decide which label to use for the type
         let baseTypeName: String
         if !selectedCustomType.isEmpty {
             baseTypeName = selectedCustomType
@@ -1319,7 +1275,6 @@ struct AddRunSheet: View {
             }
         }
 
-        // If we have a valid distance, include it in the name
         if let d = distance, d > 0 {
             let whole = floor(d)
             let isInteger = abs(d - whole) < 0.01
@@ -1327,7 +1282,6 @@ struct AddRunSheet: View {
             let unit = (abs(d - 1.0) < 0.01) ? "Mile" : "Miles"
             return "\(distanceString) \(unit) \(baseTypeName)"
         } else {
-            // No distance – just show the type name
             return baseTypeName
         }
     }
@@ -1372,9 +1326,8 @@ struct AddRunSheet: View {
             }
             .navigationTitle("Add Run")
             .scrollDismissesKeyboard(.interactively)
-            .smartTapToDismiss() // <--- SMART DISMISS
+            // Removed .smartTapToDismiss() here
             .onAppear {
-                // Reload custom types so new ones from Settings show up
                 customRunTypeNames = CustomRunTypeStorage.load()
             }
             .toolbar {
@@ -1390,7 +1343,7 @@ struct AddRunSheet: View {
                         store.addRun(
                             date: runDate,
                             type: runType,
-                            title: generatedTitle,          // Uses the new naming logic
+                            title: generatedTitle,
                             notes: runNotes,
                             distanceMiles: distance,
                             customTypeName: customType,
@@ -1401,7 +1354,6 @@ struct AddRunSheet: View {
                 }
             }
             .sheet(isPresented: $showingPaceCalculator) {
-                // Use distanceText as the miles input; fall back to 1 if invalid
                 let normalized = distanceText.replacingOccurrences(of: ",", with: ".")
                 let distance = Double(normalized) ?? 0
                 let milesInt = max(1, Int(distance.rounded(.toNearestOrEven)))
@@ -1409,7 +1361,6 @@ struct AddRunSheet: View {
                 PaceCalculatorView(
                     distanceMiles: milesInt
                 ) { text in
-                    // Put the output directly into the Pace Targets section
                     runNotes = text
                 }
             }
@@ -1492,9 +1443,8 @@ struct EditRunSheet: View {
             }
             .navigationTitle("Edit Run")
             .scrollDismissesKeyboard(.interactively)
-            .smartTapToDismiss() // <--- SMART DISMISS
+            // Removed .smartTapToDismiss() here
             .onAppear {
-                // Reload in case new custom types were added
                 customRunTypeNames = CustomRunTypeStorage.load()
             }
             .toolbar {
@@ -1750,11 +1700,10 @@ struct RunDetailView: View {
                     }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .smartTapToDismiss() // <--- SMART DISMISS
+                // Removed .smartTapToDismiss() here
 
                 if mode == .planned {
                     Button {
-                        // Prompt for time + how it went instead of instant completion
                         completionTimeText = ""
                         completionNotesText = ""
                         showingCompletionSheet = true
@@ -1786,7 +1735,6 @@ struct RunDetailView: View {
                     HStack {
                         Button("Edit") { showingEditSheet = true }
 
-                        // 🔥 Delete is now always available, planned or completed
                         Button(role: .destructive) {
                             store.deleteRun(run)
                             dismiss()
@@ -1824,7 +1772,7 @@ struct RunDetailView: View {
                     }
                     .navigationTitle("Complete Run")
                     .scrollDismissesKeyboard(.interactively)
-                    .smartTapToDismiss() // <--- SMART DISMISS
+                    // Removed .smartTapToDismiss() here
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             Button("Cancel") {
@@ -1833,7 +1781,6 @@ struct RunDetailView: View {
                         }
                         ToolbarItem(placement: .topBarTrailing) {
                             Button("Save") {
-                                // Build combined notes (time + notes)
                                 let trimmedTime = completionTimeText
                                     .trimmingCharacters(in: .whitespacesAndNewlines)
                                 let trimmedNotes = completionNotesText
@@ -1854,15 +1801,11 @@ struct RunDetailView: View {
                                 }
 
                                 showingCompletionSheet = false
-                                dismiss() // close detail view as well
+                                dismiss() 
                             }
                             .disabled(
-                                completionTimeText
-                                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .isEmpty &&
-                                completionNotesText
-                                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .isEmpty
+                                completionTimeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                completionNotesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             )
                         }
                     }
@@ -1871,7 +1814,6 @@ struct RunDetailView: View {
         }
     }
 }
-
 
 // MARK: - Week Calendar
 
